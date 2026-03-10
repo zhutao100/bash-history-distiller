@@ -1,0 +1,127 @@
+from __future__ import annotations
+
+import json
+import shlex
+import subprocess
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+from bash_history_distiller.core import DistillConfig, distill_history
+
+
+class DistillerTests(unittest.TestCase):
+    def make_config(self, root: Path, inputs: list[str]) -> DistillConfig:
+        return DistillConfig(
+            inputs=inputs,
+            output_history=root / "distilled.bash_history",
+            output_report_md=root / "audit.md",
+            output_report_json=root / "audit.json",
+            keep_recent_per_template=2,
+            similarity_group_min_count=4,
+        )
+
+    def test_dedupes_trailing_whitespace_and_keeps_latest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history = root / ".bash_history"
+            history.write_text("echo hi  \necho hi\n", encoding="utf-8")
+
+            result = distill_history(self.make_config(root, [str(history)]))
+
+            self.assertEqual([entry.normalized_text for entry in result.entries_kept], ["echo hi"])
+            self.assertEqual(result.report["drop_reasons"]["exact_duplicate_later_kept"], 1)
+
+    def test_merges_open_quote_multiline_commit_then_drops_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history = root / ".bash_history"
+            history.write_text(
+                textwrap.dedent(
+                    """\
+                    git commit -m "summary
+
+                    - detail 1
+                    - detail 2
+
+                    tail."
+                    echo keep
+                    """
+                ),
+                encoding="utf-8",
+            )
+
+            result = distill_history(self.make_config(root, [str(history)]))
+
+            kept = [entry.normalized_text for entry in result.entries_kept]
+            self.assertEqual(kept, ["echo keep"])
+            self.assertIn("multiline_commit_message", result.report["drop_reasons"])
+
+    def test_caps_overrepresented_similarity_templates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history = root / ".bash_history"
+            history.write_text(
+                "\n".join(
+                    [
+                        "tool --resume aaaaaaaaaaaaaaaaaaaaaaaa1",
+                        "tool --resume aaaaaaaaaaaaaaaaaaaaaaaa2",
+                        "tool --resume aaaaaaaaaaaaaaaaaaaaaaaa3",
+                        "tool --resume aaaaaaaaaaaaaaaaaaaaaaaa4",
+                        "tool --resume aaaaaaaaaaaaaaaaaaaaaaaa5",
+                        "echo unique",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            result = distill_history(self.make_config(root, [str(history)]))
+            kept = [entry.normalized_text for entry in result.entries_kept]
+
+            self.assertIn("echo unique", kept)
+            self.assertEqual(sum(text.startswith("tool --resume") for text in kept), 2)
+            self.assertEqual(result.report["drop_reasons"]["similarity_group_capped"], 3)
+
+    def test_output_is_readable_by_bash_history_builtin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history = root / ".bash_history"
+            history.write_text(
+                textwrap.dedent(
+                    """\
+                    echo alpha
+                    printf '%s\n' one two
+                    cat <<'EOF'
+                    hello
+                    EOF
+                    echo omega
+                    """
+                ),
+                encoding="utf-8",
+            )
+
+            config = self.make_config(root, [str(history)])
+            distill_history(config)
+
+            quoted = shlex.quote(str(config.output_history))
+            proc = subprocess.run(
+                [
+                    "bash",
+                    "-lc",
+                    f"HISTFILE=/dev/null; set -o history; history -r {quoted}; history | tail -n +1 >/dev/null",
+                ],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                self.fail(proc.stderr)
+
+            report = json.loads(config.output_report_json.read_text(encoding="utf-8"))
+            self.assertGreaterEqual(report["summary"]["kept_entries"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

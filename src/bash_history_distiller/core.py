@@ -1,0 +1,646 @@
+from __future__ import annotations
+
+import glob
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from difflib import SequenceMatcher
+from pathlib import Path
+from typing import Iterable
+
+_TIMESTAMP_RE = re.compile(r"^#(?P<epoch>\d{9,})$")
+_TM_PATH_RE = re.compile(r"/(\d{4}-\d{2}-\d{2})-(\d{6})\.previous/")
+_LONG_ID_RE = re.compile(r"^(?:[0-9a-f]{8,}|[A-Za-z0-9_-]{16,})$")
+_URL_RE = re.compile(r"^[a-z][a-z0-9+.-]*://", re.IGNORECASE)
+_NUMBER_RE = re.compile(r"^\d+(?:\.\d+)?$")
+_BULLET_RE = re.compile(r"^\s*[-*]\s+")
+_ONLY_QUOTES_RE = re.compile(r"^[\s'\"]+$")
+_SHELL_OP_RE = re.compile(r"[|&;<>(){}$`\\]")
+_TRIVIAL_COMMANDS = {
+    "cd",
+    "pwd",
+    "ls",
+    "la",
+    "ll",
+    "clear",
+    "exit",
+    "history",
+    "jobs",
+    "fg",
+    "bg",
+    "dirs",
+    "popd",
+    "pushd",
+}
+
+
+@dataclass(slots=True)
+class DistillConfig:
+    inputs: list[str]
+    output_history: Path
+    output_report_md: Path
+    output_report_json: Path | None = None
+    keep_recent_per_template: int = 3
+    similarity_group_min_count: int = 6
+    trivial_short_command_max_len: int = 16
+    trivial_short_path_component_max_len: int = 12
+    dry_run: bool = False
+
+
+@dataclass(slots=True)
+class SourceFile:
+    path: Path
+    anchor_epoch: int
+    sort_key: tuple[int, str]
+
+
+@dataclass(slots=True)
+class HistoryEntry:
+    source_path: str
+    source_index: int
+    raw_text: str
+    normalized_text: str
+    canonical_key: str
+    template_key: str
+    template_display: str
+    first_token: str
+    token_count: int
+    line_count: int
+    has_shell_ops: bool
+    timestamp_epoch: int | None
+    anchor_epoch: int
+    parse_status: str
+    keep: bool = True
+    drop_reason: str | None = None
+    diagnostics: list[str] = field(default_factory=list)
+    output_epoch: int | None = None
+
+
+@dataclass(slots=True)
+class DistillResult:
+    entries_kept: list[HistoryEntry]
+    entries_dropped: list[HistoryEntry]
+    report: dict
+
+
+def distill_history(config: DistillConfig) -> DistillResult:
+    source_files = discover_history_files(config.inputs)
+    if not source_files:
+        raise FileNotFoundError("No history files matched the supplied inputs")
+
+    raw_entries: list[HistoryEntry] = []
+    for source_file in source_files:
+        raw_entries.extend(parse_history_file(source_file))
+
+    raw_entries.sort(
+        key=lambda e: ((e.timestamp_epoch or e.anchor_epoch), e.source_path, e.source_index)
+    )
+
+    deduplicate_exact_entries(raw_entries)
+    filter_low_value_entries(raw_entries, config)
+    compress_similarity_groups(raw_entries, config)
+    refine_corrections(raw_entries)
+    assign_output_timestamps(raw_entries)
+
+    kept = [entry for entry in raw_entries if entry.keep]
+    dropped = [entry for entry in raw_entries if not entry.keep]
+
+    report = build_report(source_files, raw_entries, kept, dropped, config)
+
+    if not config.dry_run:
+        write_history_file(config.output_history, kept)
+        write_markdown_report(config.output_report_md, report)
+        if config.output_report_json is not None:
+            config.output_report_json.write_text(
+                json.dumps(report, indent=2, sort_keys=True), encoding="utf-8"
+            )
+
+    return DistillResult(entries_kept=kept, entries_dropped=dropped, report=report)
+
+
+def discover_history_files(inputs: Iterable[str]) -> list[SourceFile]:
+    seen: set[Path] = set()
+    source_files: list[SourceFile] = []
+
+    for raw_input in inputs:
+        expanded = os.path.expanduser(raw_input)
+        matches = (
+            [Path(match) for match in sorted(glob.glob(expanded, recursive=True))]
+            if has_glob(expanded)
+            else [Path(expanded)]
+        )
+        for match in matches:
+            for candidate in expand_candidate(match):
+                resolved = candidate.resolve()
+                if resolved in seen or not resolved.is_file():
+                    continue
+                seen.add(resolved)
+                anchor_epoch = infer_anchor_epoch(resolved)
+                source_files.append(
+                    SourceFile(
+                        path=resolved,
+                        anchor_epoch=anchor_epoch,
+                        sort_key=(anchor_epoch, str(resolved)),
+                    )
+                )
+
+    source_files.sort(key=lambda source: source.sort_key)
+    return source_files
+
+
+def has_glob(value: str) -> bool:
+    return any(ch in value for ch in "*?[]")
+
+
+def expand_candidate(path: Path) -> Iterable[Path]:
+    if path.is_file():
+        return [path]
+    if path.is_dir():
+        return sorted(candidate for candidate in path.rglob(".bash_history") if candidate.is_file())
+    return []
+
+
+def infer_anchor_epoch(path: Path) -> int:
+    match = _TM_PATH_RE.search(path.as_posix())
+    if match:
+        date_part, time_part = match.groups()
+        try:
+            dt = datetime.strptime(f"{date_part}{time_part}", "%Y-%m-%d%H%M%S").replace(
+                tzinfo=timezone.utc
+            )
+            return int(dt.timestamp())
+        except ValueError:
+            pass
+    stat = path.stat()
+    return int(stat.st_mtime)
+
+
+def parse_history_file(source_file: SourceFile) -> list[HistoryEntry]:
+    text = source_file.path.read_text(encoding="utf-8", errors="surrogateescape")
+    lines = text.splitlines()
+
+    if any(_TIMESTAMP_RE.match(line) for line in lines):
+        parsed = parse_timestamped_entries(lines)
+    else:
+        parsed = parse_heuristic_entries(lines)
+
+    entries: list[HistoryEntry] = []
+    for idx, (timestamp_epoch, parse_status, raw_text) in enumerate(parsed):
+        normalized_text = normalize_entry_text(raw_text)
+        if not normalized_text:
+            continue
+        first_token, token_count = inspect_tokens(normalized_text)
+        template_key, template_display = build_template(normalized_text)
+        entries.append(
+            HistoryEntry(
+                source_path=str(source_file.path),
+                source_index=idx,
+                raw_text=raw_text,
+                normalized_text=normalized_text,
+                canonical_key=canonicalize_for_dedupe(normalized_text),
+                template_key=template_key,
+                template_display=template_display,
+                first_token=first_token,
+                token_count=token_count,
+                line_count=normalized_text.count("\n") + 1,
+                has_shell_ops=bool(_SHELL_OP_RE.search(normalized_text)),
+                timestamp_epoch=timestamp_epoch,
+                anchor_epoch=source_file.anchor_epoch,
+                parse_status=parse_status,
+            )
+        )
+    return entries
+
+
+def parse_timestamped_entries(lines: list[str]) -> list[tuple[int | None, str, str]]:
+    entries: list[tuple[int | None, str, str]] = []
+    current_lines: list[str] = []
+    current_timestamp: int | None = None
+
+    for line in lines:
+        match = _TIMESTAMP_RE.match(line)
+        if match:
+            if current_lines:
+                entries.append(
+                    (
+                        current_timestamp,
+                        classify_parse_status("\n".join(current_lines)),
+                        "\n".join(current_lines),
+                    )
+                )
+                current_lines = []
+            current_timestamp = int(match.group("epoch"))
+            continue
+        current_lines.append(line)
+
+    if current_lines:
+        entries.append(
+            (
+                current_timestamp,
+                classify_parse_status("\n".join(current_lines)),
+                "\n".join(current_lines),
+            )
+        )
+
+    return entries
+
+
+def parse_heuristic_entries(lines: list[str]) -> list[tuple[int | None, str, str]]:
+    entries: list[tuple[int | None, str, str]] = []
+    buffer: list[str] = []
+
+    for line in lines:
+        if not buffer and not line.strip():
+            continue
+        buffer.append(line)
+        candidate = "\n".join(buffer)
+        parse_status = classify_parse_status(candidate)
+        if parse_status == "incomplete":
+            continue
+        entries.append((None, parse_status, candidate))
+        buffer = []
+
+    if buffer:
+        entries.append((None, "incomplete", "\n".join(buffer)))
+
+    return entries
+
+
+def classify_parse_status(command_text: str) -> str:
+    proc = subprocess.run(
+        ["bash", "-n"],
+        input=f"{command_text}\n",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode == 0:
+        return "complete"
+
+    stderr = (proc.stderr or "").lower()
+    if (
+        "unexpected eof" in stderr
+        or "unexpected end of file" in stderr
+        or "looking for matching" in stderr
+        or "here-document" in stderr
+    ):
+        return "incomplete"
+    return "syntax_error"
+
+
+def normalize_entry_text(text: str) -> str:
+    lines = [line.rstrip() for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines)
+
+
+def canonicalize_for_dedupe(text: str) -> str:
+    collapsed_blank_runs = re.sub(r"\n{3,}", "\n\n", text)
+    return hashlib.sha256(
+        collapsed_blank_runs.encode("utf-8", errors="surrogateescape")
+    ).hexdigest()
+
+
+def inspect_tokens(text: str) -> tuple[str, int]:
+    try:
+        tokens = shlex.split(text, posix=True)
+    except ValueError:
+        tokens = text.replace("\n", " ").split()
+    first = tokens[0] if tokens else ""
+    return first, len(tokens)
+
+
+def build_template(text: str) -> tuple[str, str]:
+    try:
+        tokens = shlex.split(text, posix=True)
+    except ValueError:
+        tokens = text.replace("\n", " ").split()
+
+    abstracted: list[str] = []
+    for token in tokens:
+        abstracted.append(abstract_token(token))
+    if not abstracted:
+        abstracted = ["<EMPTY>"]
+    template = " ".join(abstracted)
+    return template, template
+
+
+def abstract_token(token: str) -> str:
+    if token.startswith("--") and "=" in token:
+        name, value = token.split("=", 1)
+        return f"{name}={abstract_token(value)}"
+    if token.startswith("-"):
+        return token
+    if _URL_RE.match(token):
+        return "<URL>"
+    if token.startswith("~") or token.startswith("/") or "/" in token:
+        return "<PATH>"
+    if _NUMBER_RE.match(token):
+        return "<NUM>"
+    if _LONG_ID_RE.match(token):
+        return "<ID>"
+    if len(token) >= 24 and any(ch.isdigit() for ch in token):
+        return "<ATOM>"
+    if len(token) >= 40:
+        return "<STR>"
+    return token
+
+
+def deduplicate_exact_entries(entries: list[HistoryEntry]) -> None:
+    last_seen: dict[str, int] = {}
+    for index, entry in enumerate(entries):
+        last_seen[entry.canonical_key] = index
+
+    for index, entry in enumerate(entries):
+        if last_seen[entry.canonical_key] != index:
+            entry.keep = False
+            entry.drop_reason = "exact_duplicate_later_kept"
+
+
+def filter_low_value_entries(entries: list[HistoryEntry], config: DistillConfig) -> None:
+    for index, entry in enumerate(entries):
+        if not entry.keep:
+            continue
+
+        if entry.parse_status == "syntax_error":
+            entry.keep = False
+            entry.drop_reason = "syntax_error"
+            continue
+
+        if entry.parse_status == "incomplete":
+            entry.keep = False
+            entry.drop_reason = "incomplete_fragment"
+            continue
+
+        stripped = entry.normalized_text.strip()
+        first_line = stripped.splitlines()[0] if stripped else ""
+
+        if _ONLY_QUOTES_RE.fullmatch(stripped):
+            entry.keep = False
+            entry.drop_reason = "orphan_quote_fragment"
+            continue
+
+        if _BULLET_RE.match(first_line):
+            entry.keep = False
+            entry.drop_reason = "bullet_like_fragment"
+            continue
+
+        if looks_like_trivial_daily_command(entry, config):
+            entry.keep = False
+            entry.drop_reason = "trivial_daily_command"
+            continue
+
+        if looks_like_multiline_commit_message(entry):
+            entry.keep = False
+            entry.drop_reason = "multiline_commit_message"
+            continue
+
+        if looks_like_fragmentary_text(entry):
+            entry.keep = False
+            entry.drop_reason = "apparent_fragment"
+            continue
+
+
+def looks_like_trivial_daily_command(entry: HistoryEntry, config: DistillConfig) -> bool:
+    if entry.line_count != 1 or entry.has_shell_ops:
+        return False
+    if len(entry.normalized_text) > config.trivial_short_command_max_len:
+        return False
+    if entry.first_token not in _TRIVIAL_COMMANDS:
+        return False
+
+    try:
+        tokens = shlex.split(entry.normalized_text, posix=True)
+    except ValueError:
+        tokens = entry.normalized_text.split()
+
+    if len(tokens) <= 1:
+        return True
+    if entry.first_token == "cd":
+        target = tokens[1] if len(tokens) > 1 else ""
+        if target in {".", "..", "~/", "~"}:
+            return True
+        if "/" not in target and len(target) <= config.trivial_short_path_component_max_len:
+            return True
+    if entry.first_token in {"ls", "la", "ll"}:
+        non_flags = [token for token in tokens[1:] if not token.startswith("-")]
+        if not non_flags:
+            return True
+        return all(
+            "/" not in token and len(token) <= config.trivial_short_path_component_max_len
+            for token in non_flags
+        )
+    return len(tokens) <= 2
+
+
+def looks_like_multiline_commit_message(entry: HistoryEntry) -> bool:
+    if entry.line_count <= 1:
+        return False
+    head = entry.normalized_text.splitlines()[0]
+    if not re.match(r"^(?:command\s+)?git\s+commit\b", head):
+        return False
+    return "-m" in head or "--message" in head
+
+
+def looks_like_fragmentary_text(entry: HistoryEntry) -> bool:
+    stripped = entry.normalized_text.strip()
+    if not stripped:
+        return True
+    if entry.line_count == 1 and len(stripped.split()) <= 6:
+        if stripped[0] in {'"', "'", "`", ")", "}", ";", "|", "&"}:
+            return True
+    if entry.first_token in {"-", "*", '"', "'"}:
+        return True
+    return False
+
+
+def compress_similarity_groups(entries: list[HistoryEntry], config: DistillConfig) -> None:
+    groups: dict[str, list[HistoryEntry]] = {}
+    for entry in entries:
+        if entry.keep:
+            groups.setdefault(entry.template_key, []).append(entry)
+
+    for template_key, group in groups.items():
+        if len(group) < config.similarity_group_min_count:
+            continue
+        if template_key.count("<") == 0:
+            continue
+        if len({entry.first_token for entry in group}) < 1:
+            continue
+
+        for entry in group[: -config.keep_recent_per_template]:
+            entry.keep = False
+            entry.drop_reason = "similarity_group_capped"
+            entry.diagnostics.append(f"template={template_key}")
+
+
+def refine_corrections(entries: list[HistoryEntry]) -> None:
+    kept = [entry for entry in entries if entry.keep]
+    for current, nxt in zip(kept, kept[1:]):
+        if current.template_key != nxt.template_key:
+            continue
+        similarity = SequenceMatcher(a=current.normalized_text, b=nxt.normalized_text).ratio()
+        if similarity >= 0.995:
+            current.keep = False
+            current.drop_reason = "near_duplicate_later_kept"
+
+
+def assign_output_timestamps(entries: list[HistoryEntry]) -> None:
+    kept = [entry for entry in entries if entry.keep]
+    if not kept:
+        return
+
+    current_epoch = min((entry.timestamp_epoch or entry.anchor_epoch) for entry in kept)
+    for entry in kept:
+        desired = entry.timestamp_epoch or entry.anchor_epoch
+        current_epoch = max(current_epoch + 1, desired)
+        entry.output_epoch = current_epoch
+
+
+def write_history_file(path: Path, entries: list[HistoryEntry]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="\n") as fp:
+        for entry in entries:
+            if entry.output_epoch is None:
+                raise ValueError("Output timestamps were not assigned")
+            fp.write(f"#{entry.output_epoch}\n")
+            fp.write(entry.normalized_text)
+            fp.write("\n")
+
+
+def write_markdown_report(path: Path, report: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    lines.append("# Bash history distillation audit")
+    lines.append("")
+    lines.append("## Summary")
+    lines.append("")
+    summary = report["summary"]
+    lines.append(f"- Source files: {summary['source_files']}")
+    lines.append(f"- Parsed entries: {summary['parsed_entries']}")
+    lines.append(f"- Kept entries: {summary['kept_entries']}")
+    lines.append(f"- Dropped entries: {summary['dropped_entries']}")
+    lines.append(f"- Kept templates: {summary['kept_templates']}")
+    lines.append("")
+    lines.append("## Drop reasons")
+    lines.append("")
+    for reason, count in sorted(
+        report["drop_reasons"].items(), key=lambda item: (-item[1], item[0])
+    ):
+        lines.append(f"- `{reason}`: {count}")
+    lines.append("")
+    lines.append("## Dominant kept templates")
+    lines.append("")
+    for item in report["kept_template_top"]:
+        lines.append(f"- `{item['template']}` × {item['count']}")
+    lines.append("")
+    lines.append("## Similarity groups capped")
+    lines.append("")
+    if report["capped_templates"]:
+        for item in report["capped_templates"]:
+            lines.append(f"- `{item['template']}`: kept {item['kept']}, dropped {item['dropped']}")
+    else:
+        lines.append("- None")
+    lines.append("")
+    lines.append("## Sample dropped entries")
+    lines.append("")
+    for item in report["sample_dropped_entries"]:
+        lines.append(f"### {item['reason']}")
+        lines.append("")
+        lines.append(f"- Source: `{item['source']}`")
+        lines.append("")
+        lines.append("```bash")
+        lines.append(item["text"])
+        lines.append("```")
+        lines.append("")
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def build_report(
+    source_files: list[SourceFile],
+    entries: list[HistoryEntry],
+    kept: list[HistoryEntry],
+    dropped: list[HistoryEntry],
+    config: DistillConfig,
+) -> dict:
+    drop_reasons: dict[str, int] = {}
+    for entry in dropped:
+        reason = entry.drop_reason or "unknown"
+        drop_reasons[reason] = drop_reasons.get(reason, 0) + 1
+
+    kept_template_counts: dict[str, int] = {}
+    for entry in kept:
+        kept_template_counts[entry.template_display] = (
+            kept_template_counts.get(entry.template_display, 0) + 1
+        )
+
+    capped_templates: dict[str, dict[str, int]] = {}
+    for entry in entries:
+        if entry.drop_reason != "similarity_group_capped":
+            continue
+        info = capped_templates.setdefault(entry.template_display, {"kept": 0, "dropped": 0})
+        info["dropped"] += 1
+    for entry in kept:
+        if entry.template_display in capped_templates:
+            capped_templates[entry.template_display]["kept"] += 1
+
+    sample_dropped_entries = []
+    seen_reasons: set[str] = set()
+    for entry in dropped:
+        reason = entry.drop_reason or "unknown"
+        if reason in seen_reasons:
+            continue
+        seen_reasons.add(reason)
+        sample_dropped_entries.append(
+            {
+                "reason": reason,
+                "source": entry.source_path,
+                "text": entry.normalized_text,
+            }
+        )
+        if len(sample_dropped_entries) >= 10:
+            break
+
+    return {
+        "config": {
+            "keep_recent_per_template": config.keep_recent_per_template,
+            "similarity_group_min_count": config.similarity_group_min_count,
+            "trivial_short_command_max_len": config.trivial_short_command_max_len,
+        },
+        "summary": {
+            "source_files": len(source_files),
+            "parsed_entries": len(entries),
+            "kept_entries": len(kept),
+            "dropped_entries": len(dropped),
+            "kept_templates": len(kept_template_counts),
+        },
+        "sources": [
+            {
+                "path": str(source.path),
+                "anchor_epoch": source.anchor_epoch,
+            }
+            for source in source_files
+        ],
+        "drop_reasons": drop_reasons,
+        "kept_template_top": [
+            {"template": template, "count": count}
+            for template, count in sorted(
+                kept_template_counts.items(), key=lambda item: (-item[1], item[0])
+            )[:20]
+        ],
+        "capped_templates": [
+            {"template": template, "kept": counts["kept"], "dropped": counts["dropped"]}
+            for template, counts in sorted(
+                capped_templates.items(), key=lambda item: (-item[1]["dropped"], item[0])
+            )
+        ],
+        "sample_dropped_entries": sample_dropped_entries,
+    }

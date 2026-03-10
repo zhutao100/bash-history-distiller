@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bash-history-distiller"
+version = "0.1.0"
+description = "Heuristic distiller for bash history files and Time Machine snapshots"
+readme = "README.md"
+requires-python = ">=3.12"
+authors = [{name = "OpenAI"}]
+license = {text = "MIT"}
+dependencies = []
+
+[project.scripts]
+bash-history-distiller = "bash_history_distiller.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]

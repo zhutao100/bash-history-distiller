@@ -1,0 +1,120 @@
+# bash-history-distiller
+
+One-off heuristic distiller for `bash` history files, including current `~/.bash_history` plus archived Time Machine snapshots.
+
+It produces:
+
+- a **cleaned bash history file** written in a robust timestamped history format,
+- a **Markdown audit report**, and
+- an optional **JSON audit report**.
+
+## Why this shape
+
+The tool is intentionally conservative about file integrity and aggressive about noise reduction:
+
+- **Integrity-first output**: every emitted history entry is written with an explicit `#<epoch>` timestamp line before it. That makes multi-line entry boundaries unambiguous for `bash` history import.
+- **Exact dedupe**: commands are normalized by line ending and trailing whitespace before duplicate comparison; the newest surviving copy wins.
+- **Low-value pruning**: trivial single-line commands, orphaned fragments, syntax-error entries, incomplete fragments, and multi-line `git commit -m` message blobs are dropped.
+- **Similarity-group capping**: repetitive command families are normalized into templates (for example, command lines that differ only by IDs, paths, numbers, or long atoms) and capped so they do not dominate the final history.
+- **Auditability**: every drop is categorized; the audit report shows summary counts, capped template families, and representative dropped entries.
+
+## Layout
+
+```text
+src/bash_history_distiller/
+  __init__.py
+  cli.py
+  core.py
+tests/
+  test_distiller.py
+```
+
+## Requirements
+
+- Python 3.12+
+- `bash` available on `PATH`
+
+No third-party Python dependencies are required.
+
+## Usage
+
+### Run directly from the repo
+
+```bash
+PYTHONPATH=src python -m bash_history_distiller.cli \
+  ~/.bash_history \
+  '/Volumes/Backup/*/Macintosh HD - Data/Users/'"$USER"'/.bash_history' \
+  --output-history output/distilled.bash_history \
+  --output-report output/distilled_audit.md \
+  --output-report-json output/distilled_audit.json
+```
+
+### Install as a local tool
+
+```bash
+python -m pip install .
+
+bash-history-distiller \
+  ~/.bash_history \
+  '/Volumes/Backup/*/Macintosh HD - Data/Users/'"$USER"'/.bash_history' \
+  --output-history ./distilled.bash_history \
+  --output-report ./distilled_audit.md \
+  --output-report-json ./distilled_audit.json
+```
+
+## Recommended workflow
+
+1. Run the distiller into a fresh output directory.
+2. Inspect the Markdown audit report.
+3. Sanity-check the new history file:
+   ```bash
+   bash -lc 'HISTFILE=/dev/null; set -o history; history -r ./distilled.bash_history; history | tail'
+   ```
+4. Keep the result as an archive, or import selected entries into your live shell history workflow.
+
+## Heuristic rules
+
+### Parsing and entry reconstruction
+
+- If an input file already contains timestamped bash history entries, the tool preserves those entry boundaries.
+- Otherwise, it incrementally accumulates physical lines and asks `bash -n` whether the candidate command is complete, still incomplete, or syntactically broken.
+- Residual incomplete buffers at end-of-file are emitted into analysis and then filtered as incomplete fragments.
+
+### Drop classes
+
+The default heuristics drop entries when they appear to be:
+
+- exact duplicates of a newer surviving entry,
+- syntax errors,
+- incomplete fragments,
+- orphan quote fragments,
+- bullet-like continuation fragments,
+- trivial daily commands such as very short `cd`/`ls`-style commands,
+- multi-line `git commit -m` / `git commit --message` blobs,
+- similar repetitive template families beyond the retention cap,
+- near-duplicates where the later copy is effectively the same command.
+
+### Similarity templates
+
+Tokens are abstracted into categories such as:
+
+- `<ID>` for long opaque tokens,
+- `<NUM>` for numeric tokens,
+- `<PATH>` for path-like tokens,
+- `<URL>` for URLs,
+- `<ATOM>` / `<STR>` for long variable-looking payloads.
+
+This lets the tool group repetitive commands without hardcoding specific programs.
+
+## Running tests
+
+```bash
+PYTHONPATH=src python -m unittest discover -s tests -v
+```
+
+## Known limitations
+
+- This is a **heuristic** distiller, not a perfect shell parser.
+- It intentionally prefers robust output and noise removal over exact semantic preservation of every malformed original command.
+- Very domain-specific “useful but short” commands may still be filtered and may require threshold tuning.
+- Similarity-group capping is shape-based; if a repetitive family is actually important, increase `--keep-recent-per-template` or `--similarity-group-min-count`.
