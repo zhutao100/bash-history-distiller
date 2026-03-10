@@ -15,7 +15,8 @@ The tool is intentionally conservative about file integrity and aggressive about
 - **Integrity-first output**: every emitted history entry is written with an explicit `#<epoch>` timestamp line before it. That makes multi-line entry boundaries unambiguous for `bash` history import.
 - **Exact dedupe**: commands are normalized by line ending and trailing whitespace before duplicate comparison; the newest surviving copy wins.
 - **Low-value pruning**: trivial single-line commands, orphaned fragments, syntax-error entries, incomplete fragments, and multi-line `git commit -m` message blobs are dropped.
-- **Similarity-group capping**: repetitive command families are normalized into templates (for example, command lines that differ only by IDs, paths, numbers, or long atoms) and capped so they do not dominate the final history.
+- **Similarity-group capping**: repetitive command families are normalized into templates and broader low-value operation families so they do not dominate the final history.
+- **Stale variant pruning**: older version-shaped variants inside the same low-value operation family are dropped when a later command clearly supersedes them.
 - **Auditability**: every drop is categorized; the audit report shows summary counts, capped template families, and representative dropped entries.
 
 ## Layout
@@ -96,9 +97,11 @@ The default heuristics drop entries when they appear to be:
 - trivial daily commands such as very short `cd`/`ls`-style commands,
 - multi-line `git commit -m` / `git commit --message` blobs,
 - similar repetitive template families beyond the retention cap,
+- broader low-value operation families beyond the retention cap,
+- stale version-shaped variants superseded by a later command,
 - near-duplicates where the later copy is effectively the same command.
 
-### Similarity templates
+### Similarity templates and low-value operation families
 
 Tokens are abstracted into categories such as:
 
@@ -109,6 +112,14 @@ Tokens are abstracted into categories such as:
 - `<ATOM>` / `<STR>` for long variable-looking payloads.
 
 This lets the tool group repetitive commands without hardcoding specific programs.
+
+For broader cleanup, the distiller also uses generic low-value operation cues such as:
+
+- universal command names like `ls`, `mv`, `rm`, `mkdir`, `ln`, `which`,
+- common low-value verbs like `info`, `show`, `search`, `remove`, `checkout`, `version`, and
+- explicit in-place edit flags like `--in-place`.
+
+That broader pass is limited to single-line commands without shell operators, so pipelines like `pip list | grep ...` are not collapsed by the operation-family cap.
 
 ## Running tests
 
@@ -121,4 +132,4 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 - This is a **heuristic** distiller, not a perfect shell parser.
 - It intentionally prefers robust output and noise removal over exact semantic preservation of every malformed original command.
 - Very domain-specific “useful but short” commands may still be filtered and may require threshold tuning.
-- Similarity-group capping is shape-based; if a repetitive family is actually important, increase `--keep-recent-per-template` or `--similarity-group-min-count`.
+- Similarity-group capping is still heuristic; if a repetitive family is actually important, increase `--keep-recent-per-template` or `--similarity-group-min-count`.

@@ -86,6 +86,144 @@ class DistillerTests(unittest.TestCase):
             self.assertEqual(sum(text.startswith("tool --resume") for text in kept), 2)
             self.assertEqual(result.report["drop_reasons"]["similarity_group_capped"], 3)
 
+    def test_caps_low_value_operation_family_across_distinct_operands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history = root / ".bash_history"
+            history.write_text(
+                "\n".join(
+                    [
+                        "brew info pyenv",
+                        "brew info python@3.10",
+                        "brew info python@3.11",
+                        "brew info shfmt",
+                        "echo unique",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            result = distill_history(self.make_config(root, [str(history)]))
+            kept = [entry.normalized_text for entry in result.entries_kept]
+
+            self.assertIn("echo unique", kept)
+            self.assertEqual(sum(text.startswith("brew info ") for text in kept), 2)
+            self.assertEqual(result.report["drop_reasons"]["similarity_group_capped"], 2)
+
+    def test_drops_older_superseded_version_variant_without_family_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history = root / ".bash_history"
+            history.write_text(
+                "\n".join(
+                    [
+                        "pyenv virtualenv --system-site-packages -p /usr/local/opt/python@3.7/bin/python3.7 syspy3.7",
+                        "pyenv virtualenv --system-site-packages -p /usr/local/opt/python@3.8/bin/python3.8 syspy3.8",
+                        "echo keep",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            config = self.make_config(root, [str(history)])
+            config.similarity_group_min_count = 10
+            result = distill_history(config)
+
+            self.assertEqual(
+                [entry.normalized_text for entry in result.entries_kept],
+                [
+                    "pyenv virtualenv --system-site-packages -p /usr/local/opt/python@3.8/bin/python3.8 syspy3.8",
+                    "echo keep",
+                ],
+            )
+            self.assertEqual(result.report["drop_reasons"]["superseded_variant_later_kept"], 1)
+
+    def test_does_not_family_cap_shell_pipeline_with_low_value_head(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history = root / ".bash_history"
+            history.write_text(
+                "\n".join(
+                    [
+                        "pip list | grep -i env",
+                        "pip list | grep -i jupyter",
+                        "pip list | grep -i nbstripout",
+                        "pip list | grep -i notebook",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            result = distill_history(self.make_config(root, [str(history)]))
+
+            self.assertEqual(
+                [entry.normalized_text for entry in result.entries_kept],
+                [
+                    "pip list | grep -i env",
+                    "pip list | grep -i jupyter",
+                    "pip list | grep -i nbstripout",
+                    "pip list | grep -i notebook",
+                ],
+            )
+            self.assertNotIn("similarity_group_capped", result.report["drop_reasons"])
+
+    def test_caps_generic_nested_low_value_verb_without_tool_specific_allowlist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history = root / ".bash_history"
+            history.write_text(
+                "\n".join(
+                    [
+                        "tool namespace remove alpha",
+                        "tool namespace remove beta",
+                        "tool namespace remove gamma",
+                        "tool namespace remove delta",
+                        "echo unique",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            result = distill_history(self.make_config(root, [str(history)]))
+            kept = [entry.normalized_text for entry in result.entries_kept]
+
+            self.assertIn("echo unique", kept)
+            self.assertEqual(sum(text.startswith("tool namespace remove ") for text in kept), 2)
+            self.assertEqual(result.report["drop_reasons"]["similarity_group_capped"], 2)
+
+    def test_caps_low_value_operation_head_across_option_variants(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history = root / ".bash_history"
+            history.write_text(
+                "\n".join(
+                    [
+                        "brew info pyenv",
+                        "brew info --cask betterzip",
+                        "brew info python@3.11",
+                        "brew info flux --cask",
+                        "echo unique",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            result = distill_history(self.make_config(root, [str(history)]))
+            kept = [entry.normalized_text for entry in result.entries_kept]
+
+            self.assertIn("echo unique", kept)
+            self.assertEqual(sum(text.startswith("brew info") for text in kept), 2)
+            self.assertEqual(result.report["drop_reasons"]["similarity_group_capped"], 2)
+            self.assertIn(
+                {"template": "brew info", "kept": 2, "dropped": 2},
+                result.report["capped_templates"],
+            )
+
     def test_output_is_readable_by_bash_history_builtin(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -25,6 +25,9 @@ _SHELL_OP_RE = re.compile(r"[|&;<>(){}$`\\]")
 _MATCHING_TOKEN_RE = re.compile(r"looking for matching `(?P<token>.)'")
 _BLOCK_EOF_RE = re.compile(r"unexpected end of file from `(?P<keyword>[^']+)' command")
 _ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_PURE_VERSION_RE = re.compile(r"^v?\d+(?:\.\d+)+(?:[_-][A-Za-z0-9.]+)?$")
+_VERSION_FRAGMENT_RE = re.compile(r"v?\d+(?:\.\d+){1,}(?:[_-][A-Za-z0-9.]+)?")
+_VERBISH_TOKEN_RE = re.compile(r"^[a-z][a-z0-9._-]*$")
 _INCOMPLETE_BUFFER_LINE_LIMIT = 512
 _INCOMPLETE_BUFFER_CHAR_LIMIT = 65536
 _TRIVIAL_COMMANDS = {
@@ -43,6 +46,51 @@ _TRIVIAL_COMMANDS = {
     "popd",
     "pushd",
 }
+_COMMAND_WRAPPERS = {"builtin", "command", "env", "noglob", "sudo", "time"}
+_LOW_VALUE_VERBS = {
+    "checkout",
+    "clean",
+    "delete",
+    "fmt",
+    "format",
+    "help",
+    "info",
+    "list",
+    "ls",
+    "prefix",
+    "purge",
+    "remove",
+    "rm",
+    "search",
+    "show",
+    "status",
+    "switch",
+    "uninstall",
+    "use",
+    "version",
+    "versions",
+    "virtualenv",
+    "venv",
+    "which",
+}
+_LOW_VALUE_COMMANDS = {
+    "chmod",
+    "chown",
+    "cp",
+    "ln",
+    "ls",
+    "man",
+    "mkdir",
+    "mv",
+    "rm",
+    "rmdir",
+    "touch",
+    "type",
+    "unlink",
+    "which",
+    "whereis",
+}
+_IN_PLACE_FLAGS = {"--in-place"}
 
 
 @dataclass(slots=True)
@@ -74,6 +122,11 @@ class HistoryEntry:
     canonical_key: str
     template_key: str
     template_display: str
+    operation_head_key: str | None
+    operation_head_display: str | None
+    family_key: str | None
+    family_display: str | None
+    supersession_key: str | None
     first_token: str
     token_count: int
     line_count: int
@@ -85,6 +138,7 @@ class HistoryEntry:
     drop_reason: str | None = None
     diagnostics: list[str] = field(default_factory=list)
     output_epoch: int | None = None
+    similarity_group_display: str | None = None
 
 
 @dataclass(slots=True)
@@ -206,8 +260,22 @@ def parse_history_file(source_file: SourceFile) -> list[HistoryEntry]:
         normalized_text = normalize_entry_text(raw_text)
         if not normalized_text:
             continue
-        first_token, token_count = inspect_tokens(normalized_text)
-        template_key, template_display = build_template(normalized_text)
+        tokens = split_shell_tokens(normalized_text)
+        first_token, token_count = inspect_tokens(tokens)
+        template_key, template_display = build_template(tokens)
+        line_count = normalized_text.count("\n") + 1
+        has_shell_ops = bool(_SHELL_OP_RE.search(normalized_text))
+        if line_count == 1 and not has_shell_ops:
+            operation_head_key, operation_head_display, family_key, family_display = (
+                build_low_value_operation_keys(tokens)
+            )
+            supersession_key = build_supersession_key(tokens, family_key)
+        else:
+            operation_head_key = None
+            operation_head_display = None
+            family_key = None
+            family_display = None
+            supersession_key = None
         entries.append(
             HistoryEntry(
                 source_path=str(source_file.path),
@@ -217,10 +285,15 @@ def parse_history_file(source_file: SourceFile) -> list[HistoryEntry]:
                 canonical_key=canonicalize_for_dedupe(normalized_text),
                 template_key=template_key,
                 template_display=template_display,
+                operation_head_key=operation_head_key,
+                operation_head_display=operation_head_display,
+                family_key=family_key,
+                family_display=family_display,
+                supersession_key=supersession_key,
                 first_token=first_token,
                 token_count=token_count,
-                line_count=normalized_text.count("\n") + 1,
-                has_shell_ops=bool(_SHELL_OP_RE.search(normalized_text)),
+                line_count=line_count,
+                has_shell_ops=has_shell_ops,
                 timestamp_epoch=timestamp_epoch,
                 anchor_epoch=source_file.anchor_epoch,
                 parse_status=parse_status,
@@ -497,21 +570,19 @@ def canonicalize_for_dedupe(text: str) -> str:
     ).hexdigest()
 
 
-def inspect_tokens(text: str) -> tuple[str, int]:
+def split_shell_tokens(text: str) -> list[str]:
     try:
-        tokens = shlex.split(text, posix=True)
+        return shlex.split(text, posix=True)
     except ValueError:
-        tokens = text.replace("\n", " ").split()
+        return text.replace("\n", " ").split()
+
+
+def inspect_tokens(tokens: list[str]) -> tuple[str, int]:
     first = tokens[0] if tokens else ""
     return first, len(tokens)
 
 
-def build_template(text: str) -> tuple[str, str]:
-    try:
-        tokens = shlex.split(text, posix=True)
-    except ValueError:
-        tokens = text.replace("\n", " ").split()
-
+def build_template(tokens: list[str]) -> tuple[str, str]:
     abstracted: list[str] = []
     for token in tokens:
         abstracted.append(abstract_token(token))
@@ -533,6 +604,8 @@ def abstract_token(token: str) -> str:
         return "<PATH>"
     if _NUMBER_RE.match(token):
         return "<NUM>"
+    if _PURE_VERSION_RE.fullmatch(token):
+        return "<VER>"
     if _LONG_ID_RE.match(token):
         return "<ID>"
     if len(token) >= 24 and any(ch.isdigit() for ch in token):
@@ -540,6 +613,125 @@ def abstract_token(token: str) -> str:
     if len(token) >= 40:
         return "<STR>"
     return token
+
+
+def build_low_value_operation_keys(
+    tokens: list[str],
+) -> tuple[str | None, str | None, str | None, str | None]:
+    command_name, command_head_tokens, tail_tokens = extract_command_head(tokens)
+    if command_name is None:
+        return None, None, None, None
+    head_tokens, family_tail_tokens = select_low_value_operation_head(
+        command_name,
+        command_head_tokens,
+        tail_tokens,
+    )
+    if head_tokens is None:
+        return None, None, None, None
+
+    operation_head = " ".join(head_tokens) if head_tokens else "<EMPTY>"
+    family_tokens = list(head_tokens)
+    for token in family_tail_tokens:
+        if token.startswith("--") and "=" in token:
+            name, value = token.split("=", 1)
+            family_tokens.append(f"{name}={abstract_family_operand(value)}")
+            continue
+        if token.startswith("-"):
+            family_tokens.append(token)
+            continue
+        family_tokens.append(abstract_family_operand(token))
+
+    family = " ".join(family_tokens) if family_tokens else "<EMPTY>"
+    return operation_head, operation_head, family, family
+
+
+def extract_command_head(tokens: list[str]) -> tuple[str | None, list[str], list[str]]:
+    index = 0
+    while index < len(tokens) and _ENV_ASSIGNMENT_RE.fullmatch(tokens[index]):
+        index += 1
+    while index < len(tokens) and tokens[index] in _COMMAND_WRAPPERS:
+        index += 1
+    if index >= len(tokens):
+        return None, [], []
+
+    command_name = tokens[index]
+    head_tokens = [command_name]
+    index += 1
+
+    if command_name in {"python", "python2", "python3"} and index + 1 < len(tokens):
+        if tokens[index] == "-m":
+            head_tokens.extend(tokens[index : index + 2])
+            index += 2
+
+    return command_name, head_tokens, tokens[index:]
+
+
+def select_low_value_operation_head(
+    command_name: str,
+    command_head_tokens: list[str],
+    tail_tokens: list[str],
+) -> tuple[list[str] | None, list[str]]:
+    if command_name in _LOW_VALUE_COMMANDS:
+        return command_head_tokens, tail_tokens
+    if any(token in _IN_PLACE_FLAGS for token in tail_tokens):
+        return command_head_tokens, tail_tokens
+    if not tail_tokens or tail_tokens[0].startswith("-"):
+        return None, tail_tokens
+
+    head_tokens = list(command_head_tokens)
+    scan_index = 0
+    while scan_index < len(tail_tokens) and scan_index < 2:
+        token = tail_tokens[scan_index]
+        if token.startswith("-") or not looks_like_head_extension_token(token):
+            return None, tail_tokens
+        head_tokens.append(token)
+        scan_index += 1
+        if token in _LOW_VALUE_VERBS:
+            return head_tokens, tail_tokens[scan_index:]
+
+    return None, tail_tokens
+
+
+def looks_like_head_extension_token(token: str) -> bool:
+    if any(ch in token for ch in "*?[]"):
+        return False
+    if token in {".", ".."}:
+        return False
+    if token.startswith("~") or token.startswith("/") or "/" in token:
+        return False
+    if _URL_RE.match(token):
+        return False
+    if _NUMBER_RE.match(token):
+        return False
+    if _PURE_VERSION_RE.fullmatch(token):
+        return False
+    if _LONG_ID_RE.fullmatch(token):
+        return False
+    return _VERBISH_TOKEN_RE.fullmatch(token) is not None
+
+
+def abstract_family_operand(token: str) -> str:
+    abstracted = abstract_token(token)
+    if abstracted != token:
+        return abstracted
+    if any(ch in token for ch in "*?[]"):
+        return "<PATH>"
+    if _VERSION_FRAGMENT_RE.search(token):
+        return "<ARG>"
+    return "<ARG>"
+
+
+def build_supersession_key(tokens: list[str], family_key: str | None) -> str | None:
+    if family_key is None:
+        return None
+    normalized_tokens = [normalize_version_fragments(token) for token in tokens]
+    if normalized_tokens == tokens:
+        return None
+    return " ".join(normalized_tokens)
+
+
+def normalize_version_fragments(token: str) -> str:
+    return _VERSION_FRAGMENT_RE.sub("<VER>", token)
 
 
 def deduplicate_exact_entries(entries: list[HistoryEntry]) -> None:
@@ -651,23 +843,55 @@ def looks_like_fragmentary_text(entry: HistoryEntry) -> bool:
 
 
 def compress_similarity_groups(entries: list[HistoryEntry], config: DistillConfig) -> None:
+    cap_similarity_group(
+        entries,
+        config,
+        key_getter=lambda entry: entry.template_key,
+        display_getter=lambda entry: entry.template_display,
+    )
+    cap_similarity_group(
+        entries,
+        config,
+        key_getter=lambda entry: entry.family_key,
+        display_getter=lambda entry: entry.family_display,
+    )
+    cap_similarity_group(
+        entries,
+        config,
+        key_getter=lambda entry: entry.operation_head_key,
+        display_getter=lambda entry: entry.operation_head_display,
+        require_placeholder=False,
+    )
+
+
+def cap_similarity_group(
+    entries: list[HistoryEntry],
+    config: DistillConfig,
+    key_getter: Callable[[HistoryEntry], str | None],
+    display_getter: Callable[[HistoryEntry], str | None],
+    *,
+    require_placeholder: bool = True,
+) -> None:
     groups: dict[str, list[HistoryEntry]] = {}
     for entry in entries:
-        if entry.keep:
-            groups.setdefault(entry.template_key, []).append(entry)
+        group_key = key_getter(entry)
+        if entry.keep and group_key is not None:
+            groups.setdefault(group_key, []).append(entry)
 
-    for template_key, group in groups.items():
+    for group_key, group in groups.items():
         if len(group) < config.similarity_group_min_count:
             continue
-        if template_key.count("<") == 0:
+        if require_placeholder and group_key.count("<") == 0:
             continue
         if len({entry.first_token for entry in group}) < 1:
             continue
 
+        group_display = display_getter(group[0]) or group_key
         for entry in group[: -config.keep_recent_per_template]:
             entry.keep = False
             entry.drop_reason = "similarity_group_capped"
-            entry.diagnostics.append(f"template={template_key}")
+            entry.similarity_group_display = group_display
+            entry.diagnostics.append(f"group={group_display}")
 
 
 def refine_corrections(entries: list[HistoryEntry]) -> None:
@@ -679,6 +903,18 @@ def refine_corrections(entries: list[HistoryEntry]) -> None:
         if similarity >= 0.995:
             current.keep = False
             current.drop_reason = "near_duplicate_later_kept"
+
+    last_seen_supersession: dict[str, int] = {}
+    for index, entry in enumerate(entries):
+        if entry.keep and entry.supersession_key is not None:
+            last_seen_supersession[entry.supersession_key] = index
+
+    for index, entry in enumerate(entries):
+        if not entry.keep or entry.supersession_key is None:
+            continue
+        if last_seen_supersession[entry.supersession_key] != index:
+            entry.keep = False
+            entry.drop_reason = "superseded_variant_later_kept"
 
 
 def assign_output_timestamps(entries: list[HistoryEntry]) -> None:
@@ -774,11 +1010,19 @@ def build_report(
     for entry in entries:
         if entry.drop_reason != "similarity_group_capped":
             continue
-        info = capped_templates.setdefault(entry.template_display, {"kept": 0, "dropped": 0})
+        template = entry.similarity_group_display or entry.template_display
+        info = capped_templates.setdefault(template, {"kept": 0, "dropped": 0})
         info["dropped"] += 1
     for entry in kept:
-        if entry.template_display in capped_templates:
-            capped_templates[entry.template_display]["kept"] += 1
+        for display in {
+            entry.template_display,
+            entry.family_display,
+            entry.operation_head_display,
+        }:
+            if display is None:
+                continue
+            if display in capped_templates:
+                capped_templates[display]["kept"] += 1
 
     sample_dropped_entries = []
     seen_reasons: set[str] = set()
