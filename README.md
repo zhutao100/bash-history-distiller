@@ -78,6 +78,7 @@ bash-history-distiller \
 ### Parsing and entry reconstruction
 
 - If an input file already contains timestamped bash history entries, the tool preserves those entry boundaries.
+- Timestamped entries are still validated heuristically, so stray JSON/object lines, progress bars, and pasted prose fragments are not blindly trusted as real commands.
 - Otherwise, it incrementally accumulates physical lines and asks `bash -n` whether the candidate command is complete, still incomplete, or syntactically broken.
 - Here-document EOF warnings are treated as incomplete entries, so heredocs stay grouped instead of being split into separate commands.
 - If a single physical line has an unmatched quote or backtick and the following line already looks like a new top-level command, the malformed line is split off instead of letting later commands accidentally close it.
@@ -93,10 +94,13 @@ The default heuristics drop entries when they appear to be:
 - syntax errors,
 - incomplete fragments,
 - orphan quote fragments,
+- structured-data fragments and terminal progress/output lines,
 - bullet-like continuation fragments,
+- pasted prose / commit-message body fragments,
 - trivial daily commands such as very short `cd`/`ls`-style commands,
-- multi-line `git commit -m` / `git commit --message` blobs,
+- malformed multi-line `git commit` message blobs,
 - similar repetitive template families beyond the retention cap,
+- repetitive long command scaffolds with the same executable/subcommand and option shape beyond the retention cap,
 - broader low-value operation families beyond the retention cap,
 - stale version-shaped variants superseded by a later command,
 - near-duplicates where the later copy is effectively the same command.
@@ -112,6 +116,8 @@ Tokens are abstracted into categories such as:
 - `<ATOM>` / `<STR>` for long variable-looking payloads.
 
 This lets the tool group repetitive commands without hardcoding specific programs.
+
+For longer parameter-heavy commands, it also builds a broader command scaffold from the normalized executable/subcommand plus the option-flag shape. That helps collapse repetitive runs even when short prompt text or one-off operands would otherwise create distinct templates.
 
 For broader cleanup, the distiller also uses generic low-value operation cues such as:
 

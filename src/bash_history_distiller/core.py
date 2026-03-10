@@ -25,6 +25,11 @@ _SHELL_OP_RE = re.compile(r"[|&;<>(){}$`\\]")
 _MATCHING_TOKEN_RE = re.compile(r"looking for matching `(?P<token>.)'")
 _BLOCK_EOF_RE = re.compile(r"unexpected end of file from `(?P<keyword>[^']+)' command")
 _ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_NOTE_PREFIX_RE = re.compile(r"^[A-Z][A-Za-z0-9_ /-]{0,31}:\s")
+_PROGRESS_RE = re.compile(
+    r"^\[[=>#* .:-]{8,}\]\s+\d+%(?:\s+\d+/\d+)?(?:\s+ETA\b.*)?$",
+    re.IGNORECASE,
+)
 _PURE_VERSION_RE = re.compile(r"^v?\d+(?:\.\d+)+(?:[_-][A-Za-z0-9.]+)?$")
 _VERSION_FRAGMENT_RE = re.compile(r"v?\d+(?:\.\d+){1,}(?:[_-][A-Za-z0-9.]+)?")
 _VERBISH_TOKEN_RE = re.compile(r"^[a-z][a-z0-9._-]*$")
@@ -115,6 +120,8 @@ class HistoryEntry:
     operation_head_display: str | None
     family_key: str | None
     family_display: str | None
+    scaffold_key: str | None
+    scaffold_display: str | None
     supersession_key: str | None
     first_token: str
     token_count: int
@@ -265,6 +272,7 @@ def parse_history_file(source_file: SourceFile) -> list[HistoryEntry]:
             family_key = None
             family_display = None
             supersession_key = None
+        scaffold_key, scaffold_display = build_command_scaffold(tokens)
         entries.append(
             HistoryEntry(
                 source_path=str(source_file.path),
@@ -278,6 +286,8 @@ def parse_history_file(source_file: SourceFile) -> list[HistoryEntry]:
                 operation_head_display=operation_head_display,
                 family_key=family_key,
                 family_display=family_display,
+                scaffold_key=scaffold_key,
+                scaffold_display=scaffold_display,
                 supersession_key=supersession_key,
                 first_token=first_token,
                 token_count=token_count,
@@ -634,6 +644,38 @@ def build_low_value_operation_keys(
     return operation_head, operation_head, family, family
 
 
+def build_command_scaffold(tokens: list[str]) -> tuple[str | None, str | None]:
+    _, head_tokens, tail_tokens = extract_scaffold_head(tokens)
+    if not head_tokens:
+        return None, None
+    if len(tokens) < 8:
+        return None, None
+
+    markers: list[str] = []
+    seen_markers: set[str] = set()
+    saw_positional = False
+    for token in tail_tokens:
+        marker = normalize_scaffold_marker(token)
+        if marker is None:
+            if token not in {"+", "{}"}:
+                saw_positional = True
+            continue
+        if marker in seen_markers:
+            continue
+        seen_markers.add(marker)
+        markers.append(marker)
+
+    if len(markers) + int(saw_positional) < 3:
+        return None, None
+
+    scaffold_tokens = list(head_tokens)
+    scaffold_tokens.extend(markers)
+    if saw_positional:
+        scaffold_tokens.append("<POS>")
+    scaffold = " ".join(scaffold_tokens)
+    return scaffold, scaffold
+
+
 def extract_command_head(tokens: list[str]) -> tuple[str | None, list[str], list[str]]:
     index = 0
     while index < len(tokens) and _ENV_ASSIGNMENT_RE.fullmatch(tokens[index]):
@@ -653,6 +695,43 @@ def extract_command_head(tokens: list[str]) -> tuple[str | None, list[str], list
             index += 2
 
     return command_name, head_tokens, tokens[index:]
+
+
+def extract_scaffold_head(tokens: list[str]) -> tuple[str | None, list[str], list[str]]:
+    command_name, command_head_tokens, tail_tokens = extract_command_head(tokens)
+    if command_name is None:
+        return None, [], []
+
+    head_tokens = [normalize_command_token(command_head_tokens[0]), *command_head_tokens[1:]]
+    scan_index = 0
+    while scan_index < len(tail_tokens) and len(head_tokens) < 3:
+        token = tail_tokens[scan_index]
+        if token.startswith("-") or not looks_like_head_extension_token(token):
+            break
+        head_tokens.append(normalize_command_token(token))
+        scan_index += 1
+
+    return command_name, head_tokens, tail_tokens[scan_index:]
+
+
+def normalize_command_token(token: str) -> str:
+    if token.startswith("~") or token.startswith("/") or "/" in token:
+        basename = Path(token).name
+        if basename:
+            return basename
+    return token
+
+
+def normalize_scaffold_marker(token: str) -> str | None:
+    if token in {"|", "||", "&&", ";", ";;"}:
+        return token
+    if token == "--":
+        return token
+    if token.startswith("--"):
+        return token.split("=", 1)[0]
+    if token.startswith("-") and token != "-":
+        return token
+    return None
 
 
 def select_low_value_operation_head(
@@ -757,9 +836,24 @@ def filter_low_value_entries(entries: list[HistoryEntry], config: DistillConfig)
             entry.drop_reason = "orphan_quote_fragment"
             continue
 
+        if looks_like_structured_data_fragment(entry):
+            entry.keep = False
+            entry.drop_reason = "structured_data_fragment"
+            continue
+
+        if looks_like_progress_output(entry):
+            entry.keep = False
+            entry.drop_reason = "terminal_output_fragment"
+            continue
+
         if _BULLET_RE.match(first_line):
             entry.keep = False
             entry.drop_reason = "bullet_like_fragment"
+            continue
+
+        if looks_like_indented_text_fragment(entry):
+            entry.keep = False
+            entry.drop_reason = "apparent_fragment"
             continue
 
         if looks_like_trivial_daily_command(entry, config):
@@ -813,10 +907,24 @@ def looks_like_trivial_daily_command(entry: HistoryEntry, config: DistillConfig)
 def looks_like_multiline_commit_message(entry: HistoryEntry) -> bool:
     if entry.line_count <= 1:
         return False
-    head = entry.normalized_text.splitlines()[0]
-    if not re.match(r"^(?:command\s+)?git\s+commit\b", head):
+    lines = [line for line in entry.normalized_text.splitlines() if line.strip()]
+    if not lines:
         return False
-    return "-m" in head or "--message" in head
+
+    first_line = lines[0].strip()
+    if first_line in {'"', "'", "`"} and any(is_git_commit_line(line) for line in lines[1:]):
+        return True
+    if looks_like_note_style_text(first_line) and any(
+        is_git_commit_line(line) for line in lines[1:]
+    ):
+        return True
+
+    if not is_git_commitish_line(first_line):
+        return False
+    if any(looks_like_message_body_line(line) for line in lines[1:]):
+        return True
+
+    return is_git_commit_line(first_line) and ("-m" in first_line or "--message" in first_line)
 
 
 def looks_like_fragmentary_text(entry: HistoryEntry) -> bool:
@@ -829,6 +937,108 @@ def looks_like_fragmentary_text(entry: HistoryEntry) -> bool:
     if entry.first_token in {"-", "*", '"', "'"}:
         return True
     return False
+
+
+def looks_like_structured_data_fragment(entry: HistoryEntry) -> bool:
+    if entry.line_count != 1:
+        return False
+    stripped = entry.normalized_text.strip()
+    if not stripped:
+        return False
+    if re.fullmatch(r"[\])}]+,?", stripped):
+        return True
+    if stripped[0] in "[{" and ('":' in stripped or "':" in stripped):
+        return True
+    return False
+
+
+def looks_like_progress_output(entry: HistoryEntry) -> bool:
+    return (
+        entry.line_count == 1 and _PROGRESS_RE.fullmatch(entry.normalized_text.strip()) is not None
+    )
+
+
+def looks_like_indented_text_fragment(entry: HistoryEntry) -> bool:
+    if entry.line_count != 1:
+        return False
+    if not entry.normalized_text[:1].isspace():
+        return False
+    stripped = entry.normalized_text.strip()
+    if not stripped:
+        return False
+    return not looks_like_commandish_text(stripped)
+
+
+def looks_like_commandish_text(text: str) -> bool:
+    if re.search(r"(?:\$\(|\|\||&&|(?:^|\s)(?:[|;]|<<?|>>?)(?:\s|$))", text):
+        return True
+
+    try:
+        tokens = shlex.split(text, posix=True)
+    except ValueError:
+        tokens = text.split()
+    if not tokens:
+        return False
+
+    command_index = 0
+    while command_index < len(tokens) and _ENV_ASSIGNMENT_RE.fullmatch(tokens[command_index]):
+        command_index += 1
+    while command_index < len(tokens) and tokens[command_index] in _COMMAND_WRAPPERS:
+        command_index += 1
+    if command_index >= len(tokens):
+        return False
+
+    command = tokens[command_index]
+    if command.startswith("-"):
+        return False
+    if command.startswith(("./", "../", "/", "~/")) or "/" in command:
+        return True
+
+    tail_tokens = tokens[command_index + 1 :]
+    if len(tokens) - command_index <= 2:
+        return True
+    if any(token.startswith("-") for token in tail_tokens):
+        return True
+    return any(
+        looks_like_pathish_argument(token) or "=" in token or _URL_RE.match(token)
+        for token in tail_tokens
+    )
+
+
+def looks_like_pathish_argument(token: str) -> bool:
+    if token.startswith(("./", "../", "/", "~/")):
+        return True
+    return token.count("/") >= 2 or re.search(r"/[^/]+\.[A-Za-z0-9_-]+$", token) is not None
+
+
+def looks_like_note_style_text(text: str) -> bool:
+    return _NOTE_PREFIX_RE.match(text) is not None
+
+
+def looks_like_message_body_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return True
+    if stripped in {'"', "'", "`"}:
+        return True
+    if _BULLET_RE.match(line):
+        return True
+    if stripped.startswith("-- "):
+        return True
+    if looks_like_note_style_text(stripped):
+        return True
+    if line[:1].isspace() and not looks_like_commandish_text(stripped):
+        return True
+    return stripped[:1].isupper() and not looks_like_commandish_text(stripped)
+
+
+def is_git_commit_line(line: str) -> bool:
+    return re.match(r"^(?:command\s+)?git\s+commit\b", line.strip()) is not None
+
+
+def is_git_commitish_line(line: str) -> bool:
+    stripped = line.strip()
+    return is_git_commit_line(stripped) or stripped.startswith("git -m ")
 
 
 def compress_similarity_groups(entries: list[HistoryEntry], config: DistillConfig) -> None:
@@ -851,6 +1061,14 @@ def compress_similarity_groups(entries: list[HistoryEntry], config: DistillConfi
         display_getter=lambda entry: entry.operation_head_display,
         require_placeholder=False,
     )
+    cap_similarity_group(
+        entries,
+        config,
+        key_getter=lambda entry: entry.scaffold_key,
+        display_getter=lambda entry: entry.scaffold_display,
+        require_placeholder=False,
+        min_group_size=max(4, config.similarity_group_min_count - 1),
+    )
 
 
 def cap_similarity_group(
@@ -860,6 +1078,7 @@ def cap_similarity_group(
     display_getter: Callable[[HistoryEntry], str | None],
     *,
     require_placeholder: bool = True,
+    min_group_size: int | None = None,
 ) -> None:
     groups: dict[str, list[HistoryEntry]] = {}
     for entry in entries:
@@ -868,7 +1087,8 @@ def cap_similarity_group(
             groups.setdefault(group_key, []).append(entry)
 
     for group_key, group in groups.items():
-        if len(group) < config.similarity_group_min_count:
+        threshold = config.similarity_group_min_count if min_group_size is None else min_group_size
+        if len(group) < threshold:
             continue
         if require_placeholder and group_key.count("<") == 0:
             continue
@@ -1007,6 +1227,7 @@ def build_report(
             entry.template_display,
             entry.family_display,
             entry.operation_head_display,
+            entry.scaffold_display,
         }:
             if display is None:
                 continue

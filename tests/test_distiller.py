@@ -60,6 +60,108 @@ class DistillerTests(unittest.TestCase):
             self.assertEqual(kept, ["echo keep"])
             self.assertIn("multiline_commit_message", result.report["drop_reasons"])
 
+    def test_drops_timestamped_structured_fragments_and_progress_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history = root / ".bash_history"
+            history.write_text(
+                textwrap.dedent(
+                    """\
+                    #1700000000
+                    echo keep-one
+                    #1700000001
+                              {"role": "system", "content": "You are a helpful assistant."},
+                    #1700000002
+                              {"role": "user", "content": "Hello!"}
+                    #1700000003
+                            ],
+                    #1700000004
+                    [===========>----------------]  44%  4/9  ETA 2m15s
+                    #1700000005
+                    echo keep-two
+                    """
+                ),
+                encoding="utf-8",
+            )
+
+            result = distill_history(self.make_config(root, [str(history)]))
+
+            self.assertEqual(
+                [entry.normalized_text for entry in result.entries_kept],
+                ["echo keep-one", "echo keep-two"],
+            )
+            self.assertEqual(result.report["drop_reasons"]["structured_data_fragment"], 3)
+            self.assertEqual(result.report["drop_reasons"]["terminal_output_fragment"], 1)
+
+    def test_drops_timestamped_commit_message_fragments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history = root / ".bash_history"
+            history.write_text(
+                textwrap.dedent(
+                    """\
+                    #1700000000
+                    "
+                    git commit -m "Refactor and improve the code.
+                    #1700000001
+                      into top-level `<subpackage>.*` entries in `sys.modules`
+                    #1700000002
+                    Tests: `python3 -m pytest -q mlx_vlm/tests/test_utils.py`"
+                    git commit -m "fix: hardened utils at quantization loading and `prepare_inputs`.
+                    #1700000003
+                    git commit "feat: make modality deps optional extras.
+
+                    -- add lazy imports
+                    -- refresh tests"
+                    #1700000004
+                    echo keep
+                    """
+                ),
+                encoding="utf-8",
+            )
+
+            result = distill_history(self.make_config(root, [str(history)]))
+
+            self.assertEqual(
+                [entry.normalized_text for entry in result.entries_kept], ["echo keep"]
+            )
+            self.assertEqual(result.report["drop_reasons"]["multiline_commit_message"], 3)
+            self.assertEqual(result.report["drop_reasons"]["apparent_fragment"], 1)
+
+    def test_preserves_timestamped_multiline_json_payload_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history = root / ".bash_history"
+            history.write_text(
+                textwrap.dedent(
+                    """\
+                    #1700000000
+                    curl https://api.example.test/chat/completions -H "Content-Type: application/json" -d '{
+                      "messages": [
+                        {"role": "user", "content": "Hello"}
+                      ]
+                    }'
+                    #1700000001
+                    echo keep
+                    """
+                ),
+                encoding="utf-8",
+            )
+
+            result = distill_history(self.make_config(root, [str(history)]))
+
+            self.assertEqual(
+                [entry.normalized_text for entry in result.entries_kept],
+                [
+                    'curl https://api.example.test/chat/completions -H "Content-Type: application/json" -d \'{\n'
+                    '  "messages": [\n'
+                    '    {"role": "user", "content": "Hello"}\n'
+                    "  ]\n"
+                    "}'",
+                    "echo keep",
+                ],
+            )
+
     def test_caps_overrepresented_similarity_templates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -110,6 +212,42 @@ class DistillerTests(unittest.TestCase):
             self.assertIn("echo unique", kept)
             self.assertEqual(sum(text.startswith("brew info ") for text in kept), 2)
             self.assertEqual(result.report["drop_reasons"]["similarity_group_capped"], 2)
+
+    def test_caps_repetitive_option_scaffold_when_templates_differ(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history = root / ".bash_history"
+            history.write_text(
+                "\n".join(
+                    [
+                        'tool render --output /tmp/render-a.png --width 768 --height 1024 --prompt "short alpha" --seed 1',
+                        'tool render --output /tmp/render-b.png --width 768 --height 1024 --prompt "short beta" --seed 2',
+                        'tool render --output /tmp/render-c.png --width 768 --height 1024 --prompt "short gamma" --seed 3',
+                        'tool render --output /tmp/render-d.png --width 768 --height 1024 --prompt "short delta" --seed 4',
+                        'tool render --output /tmp/render-e.png --width 768 --height 1024 --prompt "short epsilon" --seed 5',
+                        "echo unique",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            result = distill_history(self.make_config(root, [str(history)]))
+            kept = [entry.normalized_text for entry in result.entries_kept]
+
+            self.assertIn("echo unique", kept)
+            self.assertEqual(sum(text.startswith("tool render --output ") for text in kept), 2)
+            self.assertEqual(result.report["drop_reasons"]["similarity_group_capped"], 3)
+            self.assertTrue(
+                any(
+                    item["template"].startswith(
+                        "tool render --output --width --height --prompt --seed"
+                    )
+                    and item["kept"] == 2
+                    and item["dropped"] == 3
+                    for item in result.report["capped_templates"]
+                )
+            )
 
     def test_drops_older_superseded_version_variant_without_family_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
