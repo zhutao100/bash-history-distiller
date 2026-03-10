@@ -79,6 +79,7 @@ bash-history-distiller \
 - If an input file already contains timestamped bash history entries, the tool preserves those entry boundaries.
 - Otherwise, it incrementally accumulates physical lines and asks `bash -n` whether the candidate command is complete, still incomplete, or syntactically broken.
 - Here-document EOF warnings are treated as incomplete entries, so heredocs stay grouped instead of being split into separate commands.
+- If a single physical line has an unmatched quote or backtick and the following line already looks like a new top-level command, the malformed line is split off instead of letting later commands accidentally close it.
 - If an incomplete buffer starts with an obvious continuation fragment such as a dangling closing quote or block terminator, that fragment is peeled off so later valid commands can still be recovered.
 - If a non-timestamped buffer stays incomplete for an implausibly large span, the parser resynchronizes so one broken fragment does not absorb the rest of the file.
 - Residual incomplete buffers at end-of-file are emitted into analysis and then filtered as incomplete fragments.

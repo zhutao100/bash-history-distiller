@@ -187,6 +187,80 @@ class DistillerTests(unittest.TestCase):
             self.assertEqual(result.report["drop_reasons"]["incomplete_fragment"], 1)
             self.assertEqual(result.report["drop_reasons"]["exact_duplicate_later_kept"], 1)
 
+    def test_splits_unmatched_double_quote_before_unrelated_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history = root / ".bash_history"
+            history.write_text(
+                textwrap.dedent(
+                    """\
+                    git reset --soft HEAD~1"
+                    echo keep-one
+                    echo "keep-two"
+                    """
+                ),
+                encoding="utf-8",
+            )
+
+            result = distill_history(self.make_config(root, [str(history)]))
+
+            self.assertEqual(
+                [entry.normalized_text for entry in result.entries_kept],
+                ["echo keep-one", 'echo "keep-two"'],
+            )
+            self.assertEqual(result.report["drop_reasons"]["incomplete_fragment"], 1)
+
+    def test_splits_unmatched_backtick_before_unrelated_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history = root / ".bash_history"
+            history.write_text(
+                textwrap.dedent(
+                    """\
+                    qwen-image-mps edit --outdir '/tmp/output`
+                    echo keep-one
+                    echo `date`
+                    """
+                ),
+                encoding="utf-8",
+            )
+
+            result = distill_history(self.make_config(root, [str(history)]))
+
+            self.assertEqual(
+                [entry.normalized_text for entry in result.entries_kept],
+                ["echo keep-one", "echo `date`"],
+            )
+            self.assertEqual(result.report["drop_reasons"]["incomplete_fragment"], 1)
+
+    def test_preserves_multiline_prompt_with_non_command_prose_continuation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history = root / ".bash_history"
+            history.write_text(
+                textwrap.dedent(
+                    """\
+                    qwen-image-mps edit -p "Transfer the photo into HED image,
+                    The output should be a black and white image that displays only the main object outlines.
+                    End with continuous thin lines."
+                    echo keep
+                    """
+                ),
+                encoding="utf-8",
+            )
+
+            result = distill_history(self.make_config(root, [str(history)]))
+
+            self.assertEqual(
+                [entry.normalized_text for entry in result.entries_kept],
+                [
+                    'qwen-image-mps edit -p "Transfer the photo into HED image,\n'
+                    "The output should be a black and white image that displays only the main object outlines.\n"
+                    'End with continuous thin lines."',
+                    "echo keep",
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,9 @@ _NUMBER_RE = re.compile(r"^\d+(?:\.\d+)?$")
 _BULLET_RE = re.compile(r"^\s*[-*]\s+")
 _ONLY_QUOTES_RE = re.compile(r"^[\s'\"]+$")
 _SHELL_OP_RE = re.compile(r"[|&;<>(){}$`\\]")
+_MATCHING_TOKEN_RE = re.compile(r"looking for matching `(?P<token>.)'")
+_BLOCK_EOF_RE = re.compile(r"unexpected end of file from `(?P<keyword>[^']+)' command")
+_ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 _INCOMPLETE_BUFFER_LINE_LIMIT = 512
 _INCOMPLETE_BUFFER_CHAR_LIMIT = 65536
 _TRIVIAL_COMMANDS = {
@@ -299,6 +302,19 @@ def parse_heuristic_entries(lines: list[str]) -> list[tuple[int | None, str, str
         return requeue_resync_buffer(split_index)
 
     while pending_lines or buffer:
+        if buffer and pending_lines:
+            candidate = "\n".join(buffer)
+            parse_result = inspect_parse(candidate)
+            if should_split_before_appending_line(
+                buffer,
+                parse_result,
+                pending_lines[0],
+                inspect_parse,
+            ):
+                entries.append((None, "incomplete", candidate))
+                buffer = []
+                continue
+
         if not pending_lines:
             candidate = "\n".join(buffer)
             parse_result = inspect_parse(candidate)
@@ -338,11 +354,28 @@ def analyze_parse_status(command_text: str) -> ShellParseResult:
         capture_output=True,
         check=False,
     )
-    stderr = (proc.stderr or "").lower()
+    raw_stderr = proc.stderr or ""
+    stderr = raw_stderr.lower()
     if "here-document" in stderr and "delimited by end-of-file" in stderr:
         return ShellParseResult(status="incomplete", detail="here_document")
     if proc.returncode == 0:
         return ShellParseResult(status="complete")
+
+    matching_token = extract_matching_token(raw_stderr)
+    if matching_token == "'":
+        return ShellParseResult(status="incomplete", detail="unmatched_single_quote")
+    if matching_token == '"':
+        return ShellParseResult(status="incomplete", detail="unmatched_double_quote")
+    if matching_token == "`":
+        return ShellParseResult(status="incomplete", detail="unmatched_backtick")
+    if matching_token == ")":
+        return ShellParseResult(status="incomplete", detail="unmatched_rparen")
+
+    block_match = _BLOCK_EOF_RE.search(stderr)
+    if block_match:
+        return ShellParseResult(
+            status="incomplete", detail=f"shell_block:{block_match.group('keyword')}"
+        )
 
     if (
         "unexpected eof" in stderr
@@ -351,6 +384,13 @@ def analyze_parse_status(command_text: str) -> ShellParseResult:
     ):
         return ShellParseResult(status="incomplete", detail="unexpected_eof")
     return ShellParseResult(status="syntax_error")
+
+
+def extract_matching_token(stderr: str) -> str | None:
+    match = _MATCHING_TOKEN_RE.search(stderr)
+    if match is None:
+        return None
+    return match.group("token")
 
 
 def incomplete_buffer_needs_resync(buffer: list[str]) -> bool:
@@ -367,6 +407,59 @@ def looks_like_continuation_fragment_line(line: str) -> bool:
     if stripped[0] in {'"', "'", "`", ")", "}", "]", ";", "|", "&"}:
         return True
     return stripped in {"done", "else", "elif", "esac", "fi", "then"}
+
+
+def should_split_before_appending_line(
+    buffer: list[str],
+    parse_result: ShellParseResult,
+    next_line: str,
+    inspect_parse: Callable[[str], ShellParseResult],
+) -> bool:
+    if len(buffer) != 1 or parse_result.status != "incomplete":
+        return False
+    if parse_result.detail not in {
+        "unmatched_single_quote",
+        "unmatched_double_quote",
+        "unmatched_backtick",
+    }:
+        return False
+    if not looks_like_top_level_history_line(next_line):
+        return False
+    return inspect_parse(next_line).status != "incomplete"
+
+
+def looks_like_top_level_history_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if line[:1].isspace():
+        return False
+    if looks_like_continuation_fragment_line(line):
+        return False
+
+    try:
+        tokens = shlex.split(stripped, posix=True)
+    except ValueError:
+        tokens = stripped.split()
+    if not tokens:
+        return False
+
+    command_index = 0
+    while command_index < len(tokens) and _ENV_ASSIGNMENT_RE.fullmatch(tokens[command_index]):
+        command_index += 1
+    if command_index >= len(tokens):
+        return False
+
+    command = tokens[command_index]
+    if command.startswith("-"):
+        return False
+    if command.startswith(("./", "../", "/", "~/")) or "/" in command:
+        return True
+    if command.lower() == command:
+        return True
+    if any(token.startswith("-") for token in tokens[command_index + 1 :]):
+        return True
+    return any(ch.isdigit() for ch in command) or any(ch in command for ch in "-_.:@")
 
 
 def find_incomplete_resync_split(
