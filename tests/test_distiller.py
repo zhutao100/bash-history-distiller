@@ -7,7 +7,9 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import bash_history_distiller.core as core
 from bash_history_distiller.core import DistillConfig, distill_history
 
 
@@ -92,7 +94,7 @@ class DistillerTests(unittest.TestCase):
                 textwrap.dedent(
                     """\
                     echo alpha
-                    printf '%s\n' one two
+                    printf '%s\\n' one two
                     cat <<'EOF'
                     hello
                     EOF
@@ -103,7 +105,17 @@ class DistillerTests(unittest.TestCase):
             )
 
             config = self.make_config(root, [str(history)])
-            distill_history(config)
+            result = distill_history(config)
+
+            self.assertEqual(
+                [entry.normalized_text for entry in result.entries_kept],
+                [
+                    "echo alpha",
+                    "printf '%s\\n' one two",
+                    "cat <<'EOF'\nhello\nEOF",
+                    "echo omega",
+                ],
+            )
 
             quoted = shlex.quote(str(config.output_history))
             proc = subprocess.run(
@@ -121,6 +133,59 @@ class DistillerTests(unittest.TestCase):
 
             report = json.loads(config.output_report_json.read_text(encoding="utf-8"))
             self.assertGreaterEqual(report["summary"]["kept_entries"], 2)
+
+    def test_recovers_after_large_incomplete_fragment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history = root / ".bash_history"
+            history.write_text(
+                textwrap.dedent(
+                    """\
+                    git grep "sandbox-exec" $(git for-each-ref --format=
+                    echo keep-one
+                    echo keep-two
+                    echo keep-three
+                    """
+                ),
+                encoding="utf-8",
+            )
+
+            with (
+                mock.patch.object(core, "_INCOMPLETE_BUFFER_LINE_LIMIT", 3),
+                mock.patch.object(core, "_INCOMPLETE_BUFFER_CHAR_LIMIT", 1_000_000),
+            ):
+                result = distill_history(self.make_config(root, [str(history)]))
+
+            self.assertEqual(
+                [entry.normalized_text for entry in result.entries_kept],
+                ["echo keep-one", "echo keep-two", "echo keep-three"],
+            )
+            self.assertEqual(result.report["drop_reasons"]["incomplete_fragment"], 1)
+
+    def test_recovers_after_repeated_fragmentary_continuations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history = root / ".bash_history"
+            history.write_text(
+                textwrap.dedent(
+                    """\
+                          }'
+                    echo keep-one
+                          }'
+                    echo keep-two
+                    """
+                ),
+                encoding="utf-8",
+            )
+
+            result = distill_history(self.make_config(root, [str(history)]))
+
+            self.assertEqual(
+                [entry.normalized_text for entry in result.entries_kept],
+                ["echo keep-one", "echo keep-two"],
+            )
+            self.assertEqual(result.report["drop_reasons"]["incomplete_fragment"], 1)
+            self.assertEqual(result.report["drop_reasons"]["exact_duplicate_later_kept"], 1)
 
 
 if __name__ == "__main__":

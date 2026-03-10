@@ -7,11 +7,12 @@ import os
 import re
 import shlex
 import subprocess
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 _TIMESTAMP_RE = re.compile(r"^#(?P<epoch>\d{9,})$")
 _TM_PATH_RE = re.compile(r"/(\d{4}-\d{2}-\d{2})-(\d{6})\.previous/")
@@ -21,6 +22,8 @@ _NUMBER_RE = re.compile(r"^\d+(?:\.\d+)?$")
 _BULLET_RE = re.compile(r"^\s*[-*]\s+")
 _ONLY_QUOTES_RE = re.compile(r"^[\s'\"]+$")
 _SHELL_OP_RE = re.compile(r"[|&;<>(){}$`\\]")
+_INCOMPLETE_BUFFER_LINE_LIMIT = 512
+_INCOMPLETE_BUFFER_CHAR_LIMIT = 65536
 _TRIVIAL_COMMANDS = {
     "cd",
     "pwd",
@@ -86,6 +89,12 @@ class DistillResult:
     entries_kept: list[HistoryEntry]
     entries_dropped: list[HistoryEntry]
     report: dict
+
+
+@dataclass(frozen=True, slots=True)
+class ShellParseResult:
+    status: str
+    detail: str | None = None
 
 
 def distill_history(config: DistillConfig) -> DistillResult:
@@ -252,26 +261,76 @@ def parse_timestamped_entries(lines: list[str]) -> list[tuple[int | None, str, s
 
 def parse_heuristic_entries(lines: list[str]) -> list[tuple[int | None, str, str]]:
     entries: list[tuple[int | None, str, str]] = []
+    pending_lines = deque(lines)
     buffer: list[str] = []
+    parse_cache: dict[str, ShellParseResult] = {}
 
-    for line in lines:
+    def inspect_parse(command_text: str) -> ShellParseResult:
+        cached = parse_cache.get(command_text)
+        if cached is not None:
+            return cached
+        result = analyze_parse_status(command_text)
+        parse_cache[command_text] = result
+        return result
+
+    def requeue_resync_buffer(split_index: int) -> bool:
+        if split_index < 1 or split_index >= len(buffer):
+            return False
+        entries.append((None, "incomplete", "\n".join(buffer[:split_index])))
+        replay_lines = buffer[split_index:]
+        buffer.clear()
+        for replay_line in reversed(replay_lines):
+            pending_lines.appendleft(replay_line)
+        return True
+
+    def attempt_incomplete_resync() -> bool:
+        if len(buffer) < 2:
+            return False
+        if looks_like_continuation_fragment_line(buffer[0]):
+            return requeue_resync_buffer(1)
+        if not incomplete_buffer_needs_resync(buffer):
+            return False
+        split_index = find_incomplete_resync_split(
+            buffer,
+            inspect_parse,
+        )
+        if split_index is None:
+            return False
+        return requeue_resync_buffer(split_index)
+
+    while pending_lines or buffer:
+        if not pending_lines:
+            candidate = "\n".join(buffer)
+            parse_result = inspect_parse(candidate)
+            if parse_result.status == "incomplete" and parse_result.detail != "here_document":
+                if attempt_incomplete_resync():
+                    continue
+            entries.append((None, "incomplete", candidate))
+            break
+
+        line = pending_lines.popleft()
         if not buffer and not line.strip():
             continue
+
         buffer.append(line)
         candidate = "\n".join(buffer)
-        parse_status = classify_parse_status(candidate)
-        if parse_status == "incomplete":
+        parse_result = inspect_parse(candidate)
+        if parse_result.status == "incomplete":
+            if parse_result.detail != "here_document":
+                attempt_incomplete_resync()
             continue
-        entries.append((None, parse_status, candidate))
-        buffer = []
 
-    if buffer:
-        entries.append((None, "incomplete", "\n".join(buffer)))
+        entries.append((None, parse_result.status, candidate))
+        buffer = []
 
     return entries
 
 
 def classify_parse_status(command_text: str) -> str:
+    return analyze_parse_status(command_text).status
+
+
+def analyze_parse_status(command_text: str) -> ShellParseResult:
     proc = subprocess.run(
         ["bash", "-n"],
         input=f"{command_text}\n",
@@ -279,18 +338,54 @@ def classify_parse_status(command_text: str) -> str:
         capture_output=True,
         check=False,
     )
-    if proc.returncode == 0:
-        return "complete"
-
     stderr = (proc.stderr or "").lower()
+    if "here-document" in stderr and "delimited by end-of-file" in stderr:
+        return ShellParseResult(status="incomplete", detail="here_document")
+    if proc.returncode == 0:
+        return ShellParseResult(status="complete")
+
     if (
         "unexpected eof" in stderr
         or "unexpected end of file" in stderr
         or "looking for matching" in stderr
-        or "here-document" in stderr
     ):
-        return "incomplete"
-    return "syntax_error"
+        return ShellParseResult(status="incomplete", detail="unexpected_eof")
+    return ShellParseResult(status="syntax_error")
+
+
+def incomplete_buffer_needs_resync(buffer: list[str]) -> bool:
+    return (
+        len(buffer) >= _INCOMPLETE_BUFFER_LINE_LIMIT
+        or sum(len(line) + 1 for line in buffer) >= _INCOMPLETE_BUFFER_CHAR_LIMIT
+    )
+
+
+def looks_like_continuation_fragment_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if stripped[0] in {'"', "'", "`", ")", "}", "]", ";", "|", "&"}:
+        return True
+    return stripped in {"done", "else", "elif", "esac", "fi", "then"}
+
+
+def find_incomplete_resync_split(
+    buffer: list[str],
+    inspect_parse: Callable[[str], ShellParseResult],
+) -> int | None:
+    if len(buffer) < 2:
+        return None
+
+    max_split_index = len(buffer) - 2
+    if max_split_index < 1:
+        return None
+
+    for split_index in range(1, max_split_index + 1):
+        suffix_text = "\n".join(buffer[split_index:])
+        if inspect_parse(suffix_text).status == "incomplete":
+            continue
+        return split_index
+    return None
 
 
 def normalize_entry_text(text: str) -> str:
