@@ -140,6 +140,47 @@ class DistillerTests(unittest.TestCase):
             )
             self.assertEqual(result.report["drop_reasons"]["superseded_variant_later_kept"], 1)
 
+    def test_preserves_constructive_versioned_variants_while_dropping_stale_one(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history = root / ".bash_history"
+            history.write_text(
+                "\n".join(
+                    [
+                        "pyenv virtualenv --system-site-packages -p /usr/local/opt/python@3.7/bin/python3.7 syspy3.7",
+                        "pyenv virtualenv --system-site-packages -p /usr/local/opt/python@3.8/bin/python3.8 syspy3.8",
+                        "pyenv virtualenv --symlinks --system-site-packages -p /opt/homebrew/bin/python3.13 venv313",
+                        "pyenv virtualenv --symlinks --system-site-packages -v -p /opt/homebrew/bin/python3.13 venv313",
+                        "pyenv virtualenv --symlinks --system-site-packages -v mlx-omni-server",
+                        "pyenv virtualenv --symlinks --system-site-packages -v playground",
+                        "echo keep",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            result = distill_history(self.make_config(root, [str(history)]))
+            kept = [entry.normalized_text for entry in result.entries_kept]
+
+            self.assertNotIn(
+                "pyenv virtualenv --system-site-packages -p /usr/local/opt/python@3.7/bin/python3.7 syspy3.7",
+                kept,
+            )
+            self.assertIn(
+                "pyenv virtualenv --system-site-packages -p /usr/local/opt/python@3.8/bin/python3.8 syspy3.8",
+                kept,
+            )
+            self.assertIn(
+                "pyenv virtualenv --symlinks --system-site-packages -p /opt/homebrew/bin/python3.13 venv313",
+                kept,
+            )
+            self.assertIn(
+                "pyenv virtualenv --symlinks --system-site-packages -v -p /opt/homebrew/bin/python3.13 venv313",
+                kept,
+            )
+            self.assertEqual(result.report["drop_reasons"]["superseded_variant_later_kept"], 1)
+
     def test_does_not_family_cap_shell_pipeline_with_low_value_head(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

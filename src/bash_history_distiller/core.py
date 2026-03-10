@@ -51,8 +51,6 @@ _LOW_VALUE_VERBS = {
     "checkout",
     "clean",
     "delete",
-    "fmt",
-    "format",
     "help",
     "info",
     "list",
@@ -69,22 +67,13 @@ _LOW_VALUE_VERBS = {
     "use",
     "version",
     "versions",
-    "virtualenv",
-    "venv",
     "which",
 }
 _LOW_VALUE_COMMANDS = {
-    "chmod",
-    "chown",
-    "cp",
-    "ln",
     "ls",
     "man",
-    "mkdir",
-    "mv",
     "rm",
     "rmdir",
-    "touch",
     "type",
     "unlink",
     "which",
@@ -269,7 +258,7 @@ def parse_history_file(source_file: SourceFile) -> list[HistoryEntry]:
             operation_head_key, operation_head_display, family_key, family_display = (
                 build_low_value_operation_keys(tokens)
             )
-            supersession_key = build_supersession_key(tokens, family_key)
+            supersession_key = build_supersession_key(tokens)
         else:
             operation_head_key = None
             operation_head_display = None
@@ -721,11 +710,11 @@ def abstract_family_operand(token: str) -> str:
     return "<ARG>"
 
 
-def build_supersession_key(tokens: list[str], family_key: str | None) -> str | None:
-    if family_key is None:
-        return None
+def build_supersession_key(tokens: list[str]) -> str | None:
     normalized_tokens = [normalize_version_fragments(token) for token in tokens]
     if normalized_tokens == tokens:
+        return None
+    if len(tokens) < 2:
         return None
     return " ".join(normalized_tokens)
 

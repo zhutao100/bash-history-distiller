@@ -115,11 +115,11 @@ This lets the tool group repetitive commands without hardcoding specific program
 
 For broader cleanup, the distiller also uses generic low-value operation cues such as:
 
-- universal command names like `ls`, `mv`, `rm`, `mkdir`, `ln`, `which`,
+- universal low-value or transient commands like `ls`, `rm`, `which`, `man`,
 - common low-value verbs like `info`, `show`, `search`, `remove`, `checkout`, `version`, and
 - explicit in-place edit flags like `--in-place`.
 
-That broader pass is limited to single-line commands without shell operators, so pipelines like `pip list | grep ...` are not collapsed by the operation-family cap.
+That broader pass is limited to single-line commands without shell operators, so pipelines like `pip list | grep ...` are not collapsed by the operation-family cap. More constructive versioned commands are handled separately by the stale-variant pruning pass instead of the broader head cap.
 
 ## Running tests
 
